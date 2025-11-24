@@ -13,14 +13,14 @@ app.use(express.json());
 app.use((req, res, next) => {
   res.setHeader(
     "Content-Security-Policy",
-    "default-src 'self'; connect-src 'self' http://localhost:5000 [http://127.0.0.1:5000](http://127.0.0.1:5000) http://192.168.3.8:5000"
+    "default-src 'self'; connect-src 'self' http://localhost:5000 http://127.0.0.1:5000 http://192.168.3.8:5000"
   );
   next();
 });
 
-const clientId = process.env.CLIENT_ID;
-const clientSecret = process.env.CLIENT_SECRET;
-const refreshToken = process.env.REFRESH_TOKEN;
+const clientId = "1000.VEPAX9T8TKDWJZZD95XT6NN52PRPQY";
+const clientSecret = "acca291b89430180ced19660cd28ad8ce1e4bec6e8";
+const refreshToken = "1000.465100d543b8d9471507bdf0b0263414.608f3f3817d11b09f142fd29810cca6f";
 
 let cachedAccessToken = null;
 let accessTokenExpiry = null;
@@ -64,8 +64,7 @@ async function getAccessToken() {
 }
 
 async function fetchAllTickets(accessToken, departmentIds = [], agentId = null) {
-  let from = 1,
-    limit = 100,
+  let limit = 100,
     allTickets = [];
   const deptIdsToFetch = departmentIds.length > 0 ? departmentIds : [null];
   for (const deptId of deptIdsToFetch) {
@@ -188,26 +187,34 @@ app.get("/api/zoho-assignees-with-ticket-counts", async (req, res) => {
     const departmentsResp = { data: { data: departmentList } };
     const allDepartments = departmentsResp.data.data || [];
 
-    const deptAgentNameMap = {};
-    for (const dep of allDepartments) {
-      let agentNames = [];
-      try {
-        const agents = await getAllAgentsForDepartment(dep.id, accessToken);
-        agentNames = agents.map(
+    // Parallelize ALL department agent fetches
+    const deptAgentFetchPromises = allDepartments.map(dep =>
+      getAllAgentsForDepartment(dep.id, accessToken)
+        .then(agents => agents.map(
           (a) => a.displayName || a.fullName || a.name || a.email || "Unknown"
-        );
-      } catch (err) {
-        agentNames = [];
-      }
-      deptAgentNameMap[dep.id] = agentNames;
-    }
+        ))
+        .catch(() => [])
+    );
+    const deptAgentNamesArray = await Promise.all(deptAgentFetchPromises);
+    const deptAgentNameMap = {};
+    allDepartments.forEach((dep, idx) => {
+      deptAgentNameMap[dep.id] = deptAgentNamesArray[idx];
+    });
 
+    // Parallelize missing user fetches
     const allAssigneeIds = new Set(tickets.map((t) => t.assigneeId).filter(Boolean));
     const knownUserIds = new Set(users.map((u) => u.id));
     const missingUserIds = Array.from(allAssigneeIds).filter((id) => !knownUserIds.has(id));
     if (missingUserIds.length > 0) {
-      const missingUsers = await fetchUsersByIds(accessToken, missingUserIds);
-      users = users.concat(missingUsers);
+      const missingUserPromises = missingUserIds.map(
+        id => limiter.schedule(() =>
+          axios.get(`https://desk.zoho.com/api/v1/users/${id}`, {
+            headers: { Authorization: `Zoho-oauthtoken ${accessToken}` },
+          }).then(res => res.data).catch(() => null)
+        )
+      );
+      const missingUsers = await Promise.all(missingUserPromises);
+      users = users.concat(missingUsers.filter(Boolean));
     }
 
     const ticketStatusCountMap = {},
@@ -235,7 +242,6 @@ app.get("/api/zoho-assignees-with-ticket-counts", async (req, res) => {
 
     const now = Date.now();
     const userDeptAgingCounts = {};
-
     const allUnassignedTicketNumbers = [];
 
     tickets.forEach((ticket) => {
@@ -668,3 +674,4 @@ app.get("/", (req, res) => {
 app.listen(port, () => {
   console.log(`Backend server running on port ${port}`);
 });
+
